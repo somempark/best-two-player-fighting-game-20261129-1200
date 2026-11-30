@@ -1,222 +1,295 @@
-// Ember Clash — one fighter: body, health, meter, state machine and moves.
-// Pure logic, no DOM or canvas: the Node probe drives this directly.
-import {
-  ARENA_LEFT,
-  ARENA_RIGHT,
-  FIGHTERS,
-  GRAVITY,
-  GROUND_Y,
-  JUMP_SPEED,
-  MAX_HP,
-  MAX_METER,
-  MOVES,
-  SPECIAL_COST,
-  WALK_SPEED,
-} from './config.js';
+// The fighters: a small state machine (idle, walk, jump, attack, block,
+// hit, ko) plus the CPU brain that drives player two in VS CPU mode.
+// Pure logic, no DOM: Node can import this file for headless probes.
+import { FIGHTER, GROUND_Y, ARENA, MOVES, SPECIAL, MAX_HP, MAX_METER } from './config.js';
+
+// Frames of hitstun by damage: light hits recover fast, heavy hits linger.
+function hitstunFrames(damage) {
+  return damage >= 12 ? 22 : damage >= 9 ? 16 : 11;
+}
 
 export class Fighter {
-  constructor(id, x) {
-    this.def = FIGHTERS[id];
-    this.id = id;
+  constructor(def, x, facing) {
+    this.def = def;
+    this.homeX = x;
+    this.reset(x, facing);
+    this.rounds = 0;
+  }
+
+  reset(x, facing) {
     this.x = x;
     this.y = GROUND_Y;
     this.vx = 0;
     this.vy = 0;
-    this.facing = id === 'kira' ? 1 : -1;
+    this.facing = facing;
     this.hp = MAX_HP;
     this.meter = 0;
-    this.wins = 0;
-    this.state = 'intro'; // intro | idle | walk | jump | attack | hit | blockstun | block | ko | win
-    this.stateFrame = 0;
-    this.move = null; // key into MOVES while attacking
-    this.moveFrame = 0;
+    this.state = 'idle';
+    this.stateT = 0;
+    this.move = null;
+    this.moveT = 0;
     this.hasHit = false;
     this.onGround = true;
-    this.walkCycle = 0;
+    this.walkPhase = 0;
+    this.blockstun = 0;
+    this.flash = 0;
   }
 
   get width() {
-    return this.def.width;
+    return FIGHTER.width;
   }
 
   get height() {
-    return this.def.height;
+    return FIGHTER.height;
   }
 
-  // Hurtbox: the body the opponent's attacks must overlap.
-  hurtbox() {
-    return {
-      left: this.x - this.width / 2,
-      right: this.x + this.width / 2,
-      top: this.y - this.height,
-      bottom: this.y,
-    };
+  get speed() {
+    return FIGHTER.walkSpeed * this.def.speed;
   }
 
-  // Hitbox of the active attack, or null when no attack is landing now.
-  attackBox() {
-    if (this.state !== 'attack' || !this.move) return null;
-    const m = MOVES[this.move];
-    if (this.moveFrame < m.startup || this.moveFrame >= m.startup + m.active) return null;
-    const front = this.x + (this.facing * this.width) / 2;
-    const reach = this.move === 'special' ? 0 : m.range;
-    const top = this.move === 'airKick' ? this.y - this.height * 0.55 : this.y - this.height * 0.92;
-    return {
-      left: Math.min(front, front + this.facing * reach),
-      right: Math.max(front, front + this.facing * reach),
-      top,
-      bottom: this.y - this.height * 0.15,
-    };
+  get power() {
+    return this.def.power;
   }
 
-  get busy() {
-    return ['attack', 'hit', 'blockstun', 'ko', 'intro'].includes(this.state);
+  frontX() {
+    return this.x + this.facing * (this.width / 2);
   }
 
-  get blocking() {
-    return this.state === 'block';
+  canAct() {
+    return this.state === 'idle' || this.state === 'walk' || this.state === 'block';
   }
 
-  resetForRound(x) {
-    this.x = x;
-    this.y = GROUND_Y;
-    this.vx = 0;
-    this.vy = 0;
-    this.hp = MAX_HP;
-    this.meter = Math.min(this.meter, MAX_METER);
-    this.state = 'intro';
-    this.stateFrame = 0;
-    this.move = null;
-    this.moveFrame = 0;
-    this.hasHit = false;
-    this.onGround = true;
+  canSpecial() {
+    return this.meter >= SPECIAL.cost && this.onGround && this.canAct();
   }
 
-  startAttack(moveKey) {
-    if (moveKey === 'special' && this.meter < SPECIAL_COST) return false;
-    if (moveKey === 'special') this.meter -= SPECIAL_COST;
+  spendMeter() {
+    this.meter -= SPECIAL.cost;
+  }
+
+  gainMeter(amount) {
+    this.meter = Math.min(MAX_METER, this.meter + amount);
+  }
+
+  // Begin a move. Jab/kick need the ground; dive kick needs the air.
+  startMove(key) {
+    if (key === 'dive') {
+      if (this.onGround || this.state === 'attack') return false;
+      this.state = 'attack';
+      this.move = 'dive';
+      this.moveT = 0;
+      this.hasHit = false;
+      this.stateT = 0;
+      return true;
+    }
+    if (!this.onGround || !this.canAct()) return false;
     this.state = 'attack';
-    this.stateFrame = 0;
-    this.move = moveKey;
-    this.moveFrame = 0;
+    this.move = key;
+    this.moveT = 0;
     this.hasHit = false;
+    this.stateT = 0;
     this.vx = 0;
     return true;
   }
 
-  takeHit(move, blocked) {
-    this.lastHitMove = move;
+  // Take a hit. A block still takes chip damage and a short blockstun;
+  // a clean hit costs full damage, knockback and longer hitstun.
+  applyHit(damage, knockDir, knock, blocked) {
+    if (this.hp <= 0) return;
+    this.hp = Math.max(0, this.hp - damage);
+    this.flash = 4;
     if (blocked) {
-      this.hp = Math.max(0, this.hp - 1); // chip damage through a block
-      this.state = 'blockstun';
-      this.stateFrame = 0;
-      this.vx = move.knockback * 0.35 * this.facing * -1;
-      this.meter = Math.min(MAX_METER, this.meter + 4);
-      return 'block';
+      this.state = 'block';
+      this.blockstun = 6;
+      this.vx = knockDir * knock * 0.3;
+    } else {
+      this.state = 'hit';
+      this.stateT = 0;
+      this.hitstun = hitstunFrames(damage);
+      this.vx = knockDir * knock;
+      if (!this.onGround) this.vy = Math.min(this.vy, -160);
     }
-    this.hp = Math.max(0, this.hp - move.damage);
-    this.state = 'hit';
-    this.stateFrame = 0;
-    this.vx = move.knockback * this.facing * -1;
-    this.vy = move.knockback > 6 ? -3 : 0;
-    if (this.vy !== 0) this.onGround = false;
-    this.meter = Math.min(MAX_METER, this.meter + 5);
-    return this.hp <= 0 ? 'ko' : 'hit';
+    if (this.hp <= 0) {
+      this.state = 'ko';
+      this.stateT = 0;
+      this.vx = knockDir * knock * 0.6;
+      this.vy = -260;
+      this.onGround = false;
+    }
   }
 
-  face(opponent) {
-    this.facing = opponent.x >= this.x ? 1 : -1;
+  attackActive() {
+    if (this.state !== 'attack' || !this.move) return false;
+    const m = MOVES[this.move];
+    return this.moveT >= m.startup && this.moveT < m.startup + m.active;
   }
 
-  // One fixed step. `input` is {left,right,jump,block,pressedJab,...}.
-  // Returns an event string ('jump' | 'special' | null) for sound cues.
-  step(input, opponent) {
-    this.stateFrame++;
-    let event = null;
-    if (this.state === 'ko' || this.state === 'win' || this.state === 'intro') {
-      this._physics();
-      return event;
+  attackRange() {
+    return this.move ? MOVES[this.move].range : 0;
+  }
+
+  update(dt, input) {
+    this.stateT += dt;
+    if (this.flash > 0) this.flash -= 1;
+    if (this.blockstun > 0) this.blockstun -= 1;
+
+    if (this.state === 'ko') {
+      // A knocked-out fighter tumbles to the floor and stays down.
+      this.vy += FIGHTER.gravity * dt;
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+      this.vx *= 0.9;
+      if (this.y >= GROUND_Y) {
+        this.y = GROUND_Y;
+        this.vy = 0;
+        this.vx = 0;
+        this.onGround = true;
+      }
+      return;
     }
-    if (this.state === 'hit' || this.state === 'blockstun') {
-      const m = this.lastHitMove || MOVES.jab;
-      const stun = this.state === 'hit' ? m.hitstun : m.blockstun;
-      if (this.stateFrame >= stun) {
+
+    if (this.state === 'hit') {
+      if (this.stateT * 60 >= this.hitstun) {
         this.state = 'idle';
-        this.stateFrame = 0;
+        this.stateT = 0;
+      }
+    } else if (this.state === 'attack') {
+      const m = MOVES[this.move];
+      this.moveT += 1;
+      if (this.move === 'dive') {
+        this.vy += FIGHTER.gravity * dt;
+        this.y += this.vy * dt;
+        if (this.y >= GROUND_Y) {
+          this.y = GROUND_Y;
+          this.vy = 0;
+          this.onGround = true;
+        }
+      }
+      if (this.moveT >= m.startup + m.active + m.recover) {
+        this.state = 'idle';
+        this.move = null;
+        this.stateT = 0;
+      }
+    } else {
+      // Idle / walk / block / jump: read the input.
+      const wantBlock = input.block && this.onGround && this.blockstun <= 0;
+      if (this.state === 'block' && (!input.block || !this.onGround)) {
+        this.state = 'idle';
+        this.stateT = 0;
+      }
+      if (wantBlock && this.state !== 'block') {
+        this.state = 'block';
+        this.stateT = 0;
         this.vx = 0;
       }
-      this._physics();
-      return event;
-    }
-    if (this.state === 'attack') {
-      const m = MOVES[this.move];
-      this.moveFrame++;
-      if (this.move === 'special' && this.moveFrame === m.startup && !this.hasHit) {
-        event = 'special'; // the projectile spawns in world.js
-        this.hasHit = true;
+      if (this.state !== 'block') {
+        const dir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+        if (dir !== 0 && this.onGround) {
+          this.state = 'walk';
+          this.vx = dir * this.speed;
+          this.walkPhase += dt * 12;
+        } else if (this.onGround) {
+          this.state = 'idle';
+          this.vx = 0;
+        } else if (dir !== 0) {
+          // Air steering: a jumping fighter can still drift.
+          this.vx = dir * this.speed * 0.8;
+        }
+        if (input.jump && this.onGround) {
+          this.vy = FIGHTER.jumpVel;
+          this.onGround = false;
+          this.state = 'jump';
+          this.stateT = 0;
+        }
+        if (!this.onGround && (input.jab || input.kick)) this.startMove('dive');
+        else if (input.jab) this.startMove('jab');
+        else if (input.kick) this.startMove('kick');
       }
-      if (this.moveFrame >= m.startup + m.active + m.recovery) {
-        this.state = 'idle';
-        this.stateFrame = 0;
-        this.move = null;
-      }
-      this._physics();
-      return event;
     }
 
-    // Free state: idle / walk / jump / block.
-    if (this.onGround) this.face(opponent);
-    if (input.block && this.onGround) {
-      this.state = 'block';
-      this.vx = 0;
-    } else if (input.pressedJab || input.pressedKick || input.pressedSpecial) {
-      if (!this.onGround) {
-        this.startAttack('airKick');
-      } else if (input.pressedSpecial) {
-        if (this.startAttack('special')) event = 'specialCharge';
-      } else if (input.pressedKick) {
-        this.startAttack('kick');
-      } else {
-        this.startAttack('jab');
-      }
-    } else if (input.pressedJump && this.onGround) {
-      this.vy = -JUMP_SPEED;
-      this.onGround = false;
-      this.state = 'jump';
-      event = 'jump';
-    } else if (input.left || input.right) {
-      const dir = input.left ? -1 : 1;
-      // Walking backwards while facing the foe is a retreat, never a block:
-      // the block button is the only guard.
-      this.vx = dir * WALK_SPEED;
-      this.state = 'walk';
-      this.walkCycle++;
-    } else {
-      this.vx = 0;
-      this.state = this.onGround ? 'idle' : 'jump';
-    }
-    this._physics();
-    return event;
-  }
-
-  _physics() {
-    this.x += this.vx;
-    this.y += this.vy;
-    if (!this.onGround) this.vy += GRAVITY;
-    if (this.y >= GROUND_Y) {
-      this.y = GROUND_Y;
-      this.vy = 0;
-      this.onGround = true;
-      if (this.state === 'jump') {
-        this.state = 'idle';
-        this.stateFrame = 0;
+    // Gravity and the floor, for jumps and knockback launches.
+    if (!this.onGround) {
+      this.vy += FIGHTER.gravity * dt;
+      this.y += this.vy * dt;
+      if (this.y >= GROUND_Y) {
+        this.y = GROUND_Y;
+        this.vy = 0;
+        this.onGround = true;
+        if (this.state === 'jump') {
+          this.state = 'idle';
+          this.stateT = 0;
+        }
       }
     }
-    if (this.x < ARENA_LEFT) this.x = ARENA_LEFT;
-    if (this.x > ARENA_RIGHT) this.x = ARENA_RIGHT;
+    this.x += this.vx * dt;
+    if (this.state === 'hit' || this.state === 'block') this.vx *= 0.82;
+    this.x = Math.max(ARENA.left + this.width / 2, Math.min(ARENA.right - this.width / 2, this.x));
   }
 }
 
-export function rectsOverlap(a, b) {
-  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+// The CPU brain: a plan (approach, block, strike, fire, jump-in) picked
+// every few hundred milliseconds, then held until it expires. Deterministic
+// for a given random stream, so screenshot scenes replay exactly.
+export function createBrain(rng) {
+  const brain = {
+    plan: 'approach',
+    planT: 0,
+    fired: false,
+    decide(self, foe) {
+      const dist = Math.abs(foe.x - self.x);
+      const toward = foe.x > self.x ? 1 : -1;
+      const out = { left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false };
+      this.planT -= 1 / 60;
+      if (this.planT <= 0) {
+        this.fired = false;
+        const foeAttacking = foe.state === 'attack' && foe.moveT < 10;
+        if (foeAttacking && dist < 170 && rng.chance(0.5)) {
+          this.plan = 'block';
+          this.planT = rng.range(0.25, 0.45);
+        } else if (self.meter >= SPECIAL.cost && dist > 260 && rng.chance(0.6)) {
+          this.plan = 'fire';
+          this.planT = 0.3;
+        } else if (dist > 130) {
+          this.plan = rng.chance(0.12) ? 'jump-in' : 'approach';
+          this.planT = rng.range(0.25, 0.6);
+        } else {
+          const roll = rng.next();
+          this.plan = roll < 0.5 ? 'jab' : roll < 0.85 ? 'kick' : 'jump-in';
+          this.planT = rng.range(0.2, 0.45);
+        }
+      }
+      if (this.plan === 'block') {
+        out.block = true;
+      } else if (this.plan === 'approach') {
+        if (toward > 0) out.right = true;
+        else out.left = true;
+      } else if (this.plan === 'fire') {
+        if (!this.fired) {
+          out.special = true;
+          this.fired = true;
+        }
+      } else if (this.plan === 'jab') {
+        if (!this.fired) {
+          out.jab = true;
+          this.fired = true;
+        }
+      } else if (this.plan === 'kick') {
+        if (!this.fired) {
+          out.kick = true;
+          this.fired = true;
+        }
+      } else if (this.plan === 'jump-in') {
+        if (!this.fired && self.onGround) {
+          out.jump = true;
+          this.fired = true;
+        } else if (!self.onGround) {
+          if (toward > 0) out.right = true;
+          else out.left = true;
+          if (Math.abs(foe.x - self.x) < 110 && self.y < GROUND_Y - 60) out.jab = true;
+        }
+      }
+      return out;
+    },
+  };
+  return brain;
 }

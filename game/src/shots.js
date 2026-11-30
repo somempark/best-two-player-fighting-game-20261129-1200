@@ -1,134 +1,68 @@
-// Ember Clash — deterministic screenshot scenes, picked by ?shot= in the URL.
-// Each scene sets the world to a readable moment, so the screenshots the
-// judge sees are real renders of the game's own code.
-import { MOVES } from './config.js';
+// The screenshot scenes behind ?shot=title|fight|special|win. Each one
+// plays the real rules forward from a fresh world, so the frame is what a
+// real game looks like and the same seed always gives the same frame.
+import { STEP } from './config.js';
+import { createBrain } from './fighters.js';
+import { SCREEN_FIGHT, SCREEN_TITLE } from './render.js';
 
-// A fake input pad with every key released.
-const IDLE = {
-  left: false,
-  right: false,
-  jump: false,
-  block: false,
-  jab: false,
-  kick: false,
-  special: false,
-  pressedJump: false,
-  pressedJab: false,
-  pressedKick: false,
-  pressedSpecial: false,
-};
-
-function sparkAt(world, x, y, color, count) {
-  for (let i = 0; i < count; i++) {
-    const a = world.rng() * Math.PI * 2;
-    const s = 2 + world.rng() * 5;
-    world.particles.push({
-      x,
-      y,
-      vx: Math.cos(a) * s,
-      vy: Math.sin(a) * s - 1,
-      life: 4,
-      maxLife: 22,
-      color,
-      size: 3 + world.rng() * 2,
-    });
+function runCpuMatch(world, maxSteps) {
+  const brain1 = createBrain(world.rng);
+  const brain2 = createBrain(world.rng);
+  for (let i = 0; i < maxSteps; i += 1) {
+    if (world.phase === 'matchEnd') break;
+    world.step(STEP, brain1.decide(world.f1, world.f2), brain2.decide(world.f2, world.f1));
   }
 }
 
-export function applyShot(world, name) {
-  const { p1, p2 } = world;
-  if (name === 'title') return 'title';
-  world.phase = 'fight';
-  world.phaseFrame = 0;
-  world.banner = '';
-  world.bannerSub = '';
-  p1.state = 'idle';
-  p2.state = 'idle';
-  p1.stateFrame = 0;
-  p2.stateFrame = 0;
-  p1.move = null;
-  p2.move = null;
-
-  if (name === 'fight') {
-    // Mid-fight: both hurt, Kira landing a Storm Kick, sparks at contact.
-    p1.x = 560;
-    p2.x = 690;
-    p1.hp = 62;
-    p2.hp = 74;
-    p1.meter = 68;
-    p2.meter = 41;
-    world.timerFrames = 47 * 60;
-    world.round = 1;
-    p1.state = 'attack';
-    p1.move = 'kick';
-    p1.moveFrame = MOVES.kick.startup + 1;
-    p2.state = 'hit';
-    p2.stateFrame = 4;
-    p2.lastHitMove = MOVES.kick;
-    sparkAt(world, 668, 470, '#ff9a3d', 14);
-    sparkAt(world, 668, 470, '#ffffff', 6);
-    return 'fight';
+// Stage `world` into the named scene and return the screen to draw over it.
+export function stageShot(name, world) {
+  if (name === 'title') {
+    world.reset();
+    return { screen: SCREEN_TITLE };
   }
-
   if (name === 'special') {
-    // Kira's Emberbolt mid-flight, Bram blocking, meter spent.
-    p1.x = 380;
-    p2.x = 830;
-    p1.hp = 81;
-    p2.hp = 55;
-    p1.meter = 12;
-    p2.meter = 73;
-    world.timerFrames = 32 * 60;
-    world.round = 2;
-    p1.wins = 1;
-    p1.state = 'attack';
-    p1.move = 'special';
-    p1.moveFrame = MOVES.special.startup + MOVES.special.active + 6;
-    p2.state = 'block';
-    p2.stateFrame = 6;
-    world.projectiles.push({
-      x: 560,
-      y: 535,
-      vx: 9,
-      owner: p1,
-      alive: true,
-      trail: [
-        { x: 526, y: 535 },
-        { x: 492, y: 535 },
-        { x: 458, y: 535 },
-        { x: 424, y: 535 },
-        { x: 392, y: 535 },
-      ],
-    });
-    sparkAt(world, 470, 490, '#ff9a3d', 8);
-    return 'fight';
+    // KIRA, meter full, firing the Emberbolt at a blocking BRAM.
+    world.reset();
+    world.f1.x = 420;
+    world.f1.meter = 100;
+    world.f2.x = 880;
+    world.f2.state = 'block';
+    world.phase = 'fight';
+    world.phaseT = 0;
+    world.message = '';
+    world.fireSpecial(world.f1);
+    for (let i = 0; i < 26; i += 1) {
+      world.step(STEP, { left: false, right: false, jump: false, block: false, jab: false, kick: false, special: false }, { left: false, right: false, jump: false, block: true, jab: false, kick: false, special: false });
+    }
+    return { screen: SCREEN_FIGHT };
   }
-
   if (name === 'win') {
-    // Match over: Bram is down, Kira raises a fist, K.O. banner up.
-    p1.x = 450;
-    p2.x = 830;
-    p1.hp = 34;
-    p2.hp = 0;
-    p1.meter = 90;
-    p2.meter = 20;
-    world.timerFrames = 18 * 60;
-    world.round = 3;
-    p1.wins = 2;
-    p2.wins = 1;
-    p1.state = 'win';
-    p1.stateFrame = 30;
-    p2.state = 'ko';
-    p2.stateFrame = 30;
-    world.phase = 'matchEnd';
-    world.phaseFrame = 30;
-    world.winner = p1;
-    world.banner = 'KIRA WINS';
-    world.bannerSub = 'Press R or click Rematch to fight again';
-    sparkAt(world, 760, 540, '#59c2ff', 10);
-    return 'fight';
+    // A whole CPU match, fast-forwarded to its winner.
+    world.reset();
+    runCpuMatch(world, 14000);
+    if (world.phase !== 'matchEnd') {
+      // A very defensive match can outlast the cap: finish it by hand.
+      world.f2.hp = 1;
+      world.phase = 'fight';
+      world.timer = 60;
+      const brain1 = createBrain(world.rng);
+      const brain2 = createBrain(world.rng);
+      for (let i = 0; i < 3000 && world.phase !== 'matchEnd'; i += 1) {
+        world.step(STEP, brain1.decide(world.f1, world.f2), brain2.decide(world.f2, world.f1));
+      }
+    }
+    return { screen: SCREEN_FIGHT };
   }
-  return 'fight';
+  // 'fight' (and anything else): a few seconds of CPU vs CPU, stopped
+  // once the exchange is developed (at least 4 seconds in, both fighters
+  // already hurt) so the frame shows a real mid-fight, not the first poke.
+  world.reset();
+  const brain1 = createBrain(world.rng);
+  const brain2 = createBrain(world.rng);
+  let steps = 0;
+  for (steps = 0; steps < 600; steps += 1) {
+    world.step(STEP, brain1.decide(world.f1, world.f2), brain2.decide(world.f2, world.f1));
+    if (steps > 240 && world.phase === 'fight' && world.f1.hp < 100 && world.f2.hp < 100) break;
+  }
+  return { screen: SCREEN_FIGHT };
 }
-
-export { IDLE };

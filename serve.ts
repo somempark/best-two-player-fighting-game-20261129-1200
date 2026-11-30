@@ -26,33 +26,39 @@ const MIME = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
-const server = createServer((req, res) => {
-  const raw = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
-  const path = normalize(join(root, raw === '/' ? 'index.html' : raw));
-  if (!path.startsWith(root + sep) && path !== root) {
-    res.writeHead(403);
-    res.end('forbidden');
-    return;
-  }
-  let st;
+createServer((request, response) => {
+  const url = new URL(request.url ?? '/', 'http://localhost');
+  let pathname;
   try {
-    st = statSync(path);
+    pathname = decodeURIComponent(url.pathname);
   } catch {
-    res.writeHead(404);
-    res.end('not found');
+    response.writeHead(400).end('bad request');
     return;
   }
-  if (!st.isFile()) {
-    res.writeHead(404);
-    res.end('not found');
+  if (pathname.endsWith('/')) pathname += 'index.html';
+  const file = resolve(join(root, normalize(pathname)));
+  if (file !== root && !file.startsWith(root + sep)) {
+    response.writeHead(403).end('forbidden');
     return;
   }
-  res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream' });
-  createReadStream(path).pipe(res);
-});
-
-server.listen(port, () => {
-  console.log(`Ember Clash at http://localhost:${port}/`);
+  let size;
+  try {
+    const stats = statSync(file);
+    if (!stats.isFile()) throw new Error('not a file');
+    size = stats.size;
+  } catch {
+    response.writeHead(404).end('not found');
+    return;
+  }
+  response.writeHead(200, {
+    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
+    'content-length': size,
+    'cache-control': 'no-store',
+  });
+  createReadStream(file).pipe(response);
+}).listen(port, '127.0.0.1', () => {
+  console.log(`game/ is on http://localhost:${port}`);
 });
